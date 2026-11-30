@@ -891,8 +891,97 @@ function ajustarTodasSequencias(){
   let mudou=moverRevsAtrasadasParaHoje();
   (e.cronogramas||[]).forEach(c=>{
     [...new Set((c.revs||[]).map(r=>r.di))].forEach(di=>{ if(ajustarSequenciaRevs(c,di)) mudou=true; });
+    // limite de revisões por dia ligado: o que passar do limite vai para os dias seguintes
+    if(c.revsPorDia && planoRevsPorDia(c, c.revsPorDia).length){ aplicarRevsPorDia(c, c.revsPorDia); mudou=true; }
   });
   return mudou;
+}
+
+// ----- Reorganizar revisões: no máximo N por dia -----
+// Só empurra para frente (nunca adianta). Mantém a ordem e a distância entre as revisões de um mesmo
+// estudo (7d → 14d → 30d → 60d): se a de 7 dias anda 2 dias, as seguintes andam junto.
+// Devolve a lista de mudanças [{r, nova}] sem alterar nada.
+function planoRevsPorDia(c, limite){
+  const hoje = new Date(); hoje.setHours(0,0,0,0);
+  const hojeStr = fmtDMY(hoje);
+  const ordem = t => INTERVALOS_REV.findIndex(x=>x.t===t);
+  const ocupados = {};
+  // as já feitas hoje contam no limite de hoje
+  c.revs.forEach(r=>{ if(r.s==='c' && r.dr===hojeStr) ocupados[hojeStr] = (ocupados[hojeStr]||0) + 1; });
+  const pend = c.revs.filter(r=>r.s==='p')
+    .sort((a,b)=>parseDMY(a.dr)-parseDMY(b.dr) || ordem(a.t)-ordem(b.t) || String(a.id).localeCompare(String(b.id)));
+  const colocada = {}; // di|t → data nova
+  const mudancas = [];
+  pend.forEach(r=>{
+    let d = parseDMY(r.dr);
+    if(d < hoje) d = new Date(hoje);
+    const k = ordem(r.t);
+    if(k > 0){
+      const ant = INTERVALOS_REV[k-1];
+      const dAnt = colocada[r.di+'|'+ant.t] || (()=>{ const x = c.revs.find(y=>y.di===r.di && y.t===ant.t); return x ? parseDMY(x.dr) : null; })();
+      if(dAnt){ const minimo = addDias(dAnt, INTERVALOS_REV[k].dias - ant.dias); if(d < minimo) d = minimo; }
+    }
+    while((ocupados[fmtDMY(d)]||0) >= limite) d = addDias(d, 1);
+    const nova = fmtDMY(d);
+    ocupados[nova] = (ocupados[nova]||0) + 1;
+    colocada[r.di+'|'+r.t] = d;
+    if(nova !== r.dr) mudancas.push({r, nova});
+  });
+  return mudancas;
+}
+function aplicarRevsPorDia(c, limite){
+  const mud = planoRevsPorDia(c, limite);
+  mud.forEach(({r, nova})=>{ r.dr = nova; });
+  return mud;
+}
+function reorganizarRevs(){
+  const c = currentC();
+  const pend = c.revs.filter(r=>r.s==='p').length;
+  if(!pend){ ntf('Nenhuma revisão pendente para organizar.','warn'); return; }
+  const opcoes = [2,3].map(n=>{
+    const mud = planoRevsPorDia(c, n);
+    const ultima = c.revs.filter(r=>r.s==='p').map(r=>{ const m = mud.find(x=>x.r===r); return parseDMY(m ? m.nova : r.dr); }).sort((a,b)=>b-a)[0];
+    const maiorAtraso = mud.reduce((mx,{r,nova})=>Math.max(mx, Math.round((parseDMY(nova)-Math.max(parseDMY(r.dr), new Date().setHours(0,0,0,0)))/86400000)), 0);
+    return {n, mud, ultima, maiorAtraso};
+  });
+  document.getElementById('modal-root').innerHTML = `
+    <div class="modal-overlay" id="modal-overlay">
+      <div class="modal-box fade" style="max-width:560px">
+        <h3 class="text-lg font-bold mb-1">📅 Reorganizar revisões</h3>
+        <p class="text-sm text-gray-500 mb-4">${pend} revisões pendentes em <b>${escHtml(c.nome)}</b>. O que passar do limite vai para os dias seguintes, mantendo a distância entre as revisões de um mesmo estudo. Nenhuma revisão é adiantada.</p>
+        <div class="grid sm:grid-cols-2 gap-3 mb-4">${opcoes.map(o=>`
+          <button onclick="confirmarRevsPorDia(${o.n})" class="text-left border-2 ${c.revsPorDia===o.n?'border-indigo-500 bg-indigo-50':'border-gray-200 hover:border-indigo-300'} rounded-xl p-4">
+            <p class="text-xl font-bold text-indigo-700">${o.n} por dia</p>
+            <p class="text-sm text-gray-600 mt-1">${o.mud.length ? `${o.mud.length} revisões mudam de data` : 'nada muda'}</p>
+            <p class="text-xs text-gray-500">última em ${fmtDMY(o.ultima)}</p>
+            ${o.maiorAtraso ? `<p class="text-xs ${o.maiorAtraso>14?'text-red-600 font-bold':'text-amber-600'}">a mais empurrada anda ${o.maiorAtraso} dia(s)</p>` : ''}
+          </button>`).join('')}</div>
+        <label class="flex items-start gap-2 text-sm text-gray-700 mb-4 cursor-pointer">
+          <input id="rv-manter" type="checkbox" ${c.revsPorDia||!('revsPorDia' in c)?'checked':''} class="w-4 h-4 mt-0.5 accent-indigo-600">
+          <span><b>Manter esse limite sempre</b> — revisões novas e as atrasadas também respeitam o limite, sozinhas.</span>
+        </label>
+        <div class="flex gap-3">
+          ${c.revsPorDia?`<button onclick="confirmarRevsPorDia(0)" class="border-2 border-gray-200 text-gray-600 rounded-lg px-3 py-2.5 text-sm font-semibold hover:bg-gray-50">Tirar o limite</button>`:''}
+          <button onclick="document.getElementById('modal-root').innerHTML=''" class="flex-1 border-2 border-gray-200 text-gray-600 rounded-lg py-2.5 font-semibold hover:bg-gray-50">Cancelar</button>
+        </div>
+      </div>
+    </div>`;
+}
+function confirmarRevsPorDia(n){
+  const c = currentC();
+  if(!n){
+    delete c.revsPorDia;
+    document.getElementById('modal-root').innerHTML='';
+    sv(); rend(); ntf('Limite de revisões por dia desligado.');
+    return;
+  }
+  const manter = document.getElementById('rv-manter')?.checked;
+  const mud = aplicarRevsPorDia(c, n);
+  if(manter) c.revsPorDia = n; else delete c.revsPorDia;
+  document.getElementById('modal-root').innerHTML='';
+  revsSemanaOffset = 0;
+  sv(); rend();
+  ntf(`📅 Revisões organizadas em até ${n} por dia${mud.length?` (${mud.length} mudaram de data)`:''}.`);
 }
 
 // Gera as 4 revisões a partir da data escolhida pelo usuário (sem limite por dia)
@@ -4352,7 +4441,10 @@ ${e.aba==='revs'?(()=>{
   const completasSemana = completasTodas.filter(r=>{const iso=dmyParaISO(r.dr); return iso>=segundaISO && iso<=domingoISO;});
 
   return `<div>
-<h2 class="text-2xl font-bold mb-2">🔄 Revisões por Data — ${c.nome}</h2>
+<div class="flex items-center gap-3 mb-2 flex-wrap">
+  <h2 class="text-2xl font-bold flex-1">🔄 Revisões por Data — ${c.nome}</h2>
+  <button onclick="reorganizarRevs()" title="Espalhar as revisões em no máximo 2 ou 3 por dia" class="bg-white border-2 border-indigo-200 text-indigo-700 hover:bg-indigo-50 px-3 py-2 rounded-lg text-sm font-bold">📅 Reorganizar${c.revsPorDia?` · ${c.revsPorDia} por dia`:''}</button>
+</div>
 <div class="flex items-center gap-3 mb-6 flex-wrap">
   <button onclick="mudarSemanaRevs(-1)" class="bg-gray-200 hover:bg-gray-300 text-gray-700 w-9 h-9 rounded-lg font-bold text-lg" title="Semana anterior">←</button>
   <div class="font-bold text-gray-700 text-sm min-w-[180px] text-center">${rangeLabel}</div>
@@ -4580,6 +4672,8 @@ ${e.cronogramas.length>1&&pdEscopo()==='todos'?pdResumoPorPlano():''}
   window.irParaSemanaAtualAgenda = irParaSemanaAtualAgenda;
   window.irParaSemanaDaData = irParaSemanaDaData;
   window.mudarSemanaRevs = mudarSemanaRevs;
+  window.reorganizarRevs = reorganizarRevs;
+  window.confirmarRevsPorDia = confirmarRevsPorDia;
   window.irParaSemanaAtualRevs = irParaSemanaAtualRevs;
   window.irParaSemanaRevsDaData = irParaSemanaRevsDaData;
   window.salvarRotinaCelula = salvarRotinaCelula;
