@@ -316,13 +316,205 @@ function ntf(msg,tp='ok'){
 // ===== CRONOGRAMAS (X, Y, ...) =====
 function novoCronograma(){
   const sugestao = 'Cronograma ' + String.fromCharCode(88 + e.cronogramas.length); // X, Y, Z...
-  const nome = prompt('Nome do novo cronograma:', sugestao);
-  if(!nome) return;
+  document.getElementById('modal-root').innerHTML = `
+    <div class="modal-overlay" id="modal-overlay">
+      <div class="modal-box fade" style="max-width:520px">
+        <h3 class="text-lg font-bold mb-3">📁 Novo cronograma</h3>
+        <label class="block text-sm font-semibold text-gray-700 mb-1">Nome</label>
+        <input id="nc-nome" value="${escHtml(sugestao)}" class="w-full border-2 border-gray-300 rounded-lg p-2 text-sm mb-4 focus:border-indigo-500 focus:outline-none">
+        <p class="text-sm font-semibold text-gray-700 mb-2">Tipo</p>
+        <label class="flex items-start gap-3 border-2 border-gray-200 rounded-xl p-3 mb-2 cursor-pointer hover:bg-gray-50">
+          <input type="radio" name="nc-tipo" value="aulas" checked class="mt-1 accent-indigo-600">
+          <span><b>📚 Por aulas ou conteúdos</b><br><span class="text-xs text-gray-500">Cada matéria tem aulas ou uma lista de conteúdos para marcar, com revisões.</span></span>
+        </label>
+        <label class="flex items-start gap-3 border-2 border-gray-200 rounded-xl p-3 mb-4 cursor-pointer hover:bg-gray-50">
+          <input type="radio" name="nc-tipo" value="peso" class="mt-1 accent-indigo-600">
+          <span><b>⚖️ Por peso (só questões)</b><br><span class="text-xs text-gray-500">1 matéria por dia; as de maior peso aparecem em mais dias. Ex.: Técnicas Audiovisuais 60%, Português 30%, Direito 10%.</span></span>
+        </label>
+        <div class="flex gap-3">
+          <button onclick="document.getElementById('modal-root').innerHTML=''" class="flex-1 border-2 border-gray-200 text-gray-600 rounded-lg py-2.5 font-semibold hover:bg-gray-50">Cancelar</button>
+          <button onclick="criarCronograma()" class="flex-1 bg-indigo-600 text-white rounded-lg py-2.5 font-semibold hover:bg-indigo-700">Criar</button>
+        </div>
+      </div>
+    </div>`;
+}
+function criarCronograma(){
+  const nome = document.getElementById('nc-nome').value.trim();
+  if(!nome){ ntf('❌ Dê um nome ao cronograma','er'); return; }
+  const tipo = document.querySelector('input[name="nc-tipo"]:checked')?.value;
   const c = novoCronogramaObj(nome);
+  if(tipo==='peso'){ c.tipo = 'peso'; c.pesoFeitos = {}; }
   e.cronogramas.push(c);
   e.currentCronoId = c.id;
+  e.aba = 'plano';
+  document.getElementById('modal-root').innerHTML = '';
   sv();rend();
-  ntf(`📁 ${nome} criado!`);
+  ntf(tipo==='peso' ? `⚖️ ${nome} criado! Agora adicione as matérias e os pesos.` : `📁 ${nome} criado!`);
+}
+
+// ===== CRONOGRAMA POR PESO (só questões) =====
+// 1 matéria por dia. A matéria do dia é a que está mais "atrasada" em relação ao seu peso:
+// com 60/30/10, em 10 dias estudados saem 6, 3 e 1 dias de cada, bem intercalados.
+// Dia não estudado não gasta a vez: a matéria passa para o dia seguinte.
+// As matérias ficam em c.cron (com m.peso), assim a aba Questões, Análises e Caderno já as enxergam.
+function pesoMaterias(c){ return c.cron.filter(m=>m.peso>0); }
+function pesoFeitos(c){ return c.pesoFeitos ||= {}; }
+// próximas n matérias a partir do que já foi feito (contagem por matéria)
+function pesoProximas(c, n, contagemInicial){
+  const mats = pesoMaterias(c);
+  const total = mats.reduce((s,m)=>s+m.peso,0);
+  if(!total) return [];
+  const cont = {...contagemInicial};
+  let feitosTot = Object.values(cont).reduce((s,x)=>s+x,0);
+  const out = [];
+  for(let i=0;i<n;i++){
+    let melhor = null, falta = -Infinity;
+    mats.forEach(m=>{
+      const f = m.peso/total*(feitosTot+1) - (cont[m.ma]||0);
+      if(f > falta + 1e-9 || (Math.abs(f-falta)<1e-9 && m.peso > melhor.peso)){ falta = f; melhor = m; }
+    });
+    out.push(melhor.ma);
+    cont[melhor.ma] = (cont[melhor.ma]||0) + 1;
+    feitosTot++;
+  }
+  return out;
+}
+function pesoContagem(c, antesDe){
+  const cont = {};
+  Object.entries(pesoFeitos(c)).forEach(([iso,ma])=>{ if(!antesDe || iso < antesDe) cont[ma] = (cont[ma]||0) + 1; });
+  return cont;
+}
+// matéria de cada dia a partir de hoje (hoje feito mostra o que foi feito)
+function pesoAgenda(c, dias){
+  const hj = hojeISO(), feitos = pesoFeitos(c);
+  const futuras = pesoProximas(c, dias, pesoContagem(c, hj));
+  const out = [];
+  let k = 0;
+  for(let i=0;i<dias;i++){
+    const iso = addDiasISO(hj, i);
+    if(i===0 && feitos[hj]){ out.push({iso, ma:feitos[hj], feito:true}); continue; }
+    out.push({iso, ma:futuras[k++], feito:false});
+  }
+  return out;
+}
+function pesoAddMateria(){
+  const c = currentC();
+  const nome = document.getElementById('pm-nome').value.trim();
+  const peso = parseFloat(String(document.getElementById('pm-peso').value).replace(',','.'));
+  if(!nome || !(peso>0)){ ntf('❌ Informe a matéria e o peso','er'); return; }
+  if(c.cron.some(m=>m.ma.toLowerCase()===nome.toLowerCase())){ ntf('❌ Essa matéria já está no plano','er'); return; }
+  c.cron.push({id:'m'+Date.now()+Math.random().toString(36).substr(2,4), ma:nome, peso, aulasTotal:0, aulasConcluidas:0, concluido:false});
+  sv(); rend();
+  setTimeout(()=>document.getElementById('pm-nome')?.focus(), 0);
+}
+function pesoMudar(id, valor){
+  const m = currentC().cron.find(x=>x.id===id);
+  const peso = parseFloat(String(valor).replace(',','.'));
+  if(!m || !(peso>=0)) return;
+  m.peso = peso; sv(); rend();
+}
+function pesoRegistrar(ma){
+  const c = currentC(), hj = hojeISO();
+  registrarQuestoes(ma, ()=>{ pesoFeitos(c)[hj] = ma; });
+}
+function pesoMarcarHoje(ma){
+  const c = currentC(), hj = hojeISO();
+  if(pesoFeitos(c)[hj]) delete pesoFeitos(c)[hj]; else pesoFeitos(c)[hj] = ma;
+  sv(); rend();
+}
+function pesoCorDe(c, ma){
+  const i = pesoMaterias(c).findIndex(m=>m.ma===ma);
+  return ['#6366f1','#ec4899','#f59e0b','#10b981','#0ea5e9','#8b5cf6','#ef4444','#14b8a6'][(i<0?0:i) % 8];
+}
+function renderPlanoPeso(c){
+  const mats = pesoMaterias(c), total = mats.reduce((s,m)=>s+m.peso,0);
+  const feitos = pesoFeitos(c), diasTot = Object.keys(feitos).length;
+  const cont = pesoContagem(c);
+  const ag = pesoAgenda(c, 14), hoje = ag[0];
+  const questoesDe = ma => (c.questoes||[]).filter(q=>q.ma===ma);
+  return `
+<h2 class="text-2xl font-bold mb-1">⚖️ Plano por peso — ${escHtml(c.nome)}</h2>
+<p class="text-gray-500 text-sm mb-5">1 matéria por dia, só questões. Quanto maior o peso, mais dias a matéria aparece. Se não estudar num dia, a matéria passa para o dia seguinte.</p>
+${hoje && hoje.ma ? `<div class="rounded-2xl p-5 mb-6 text-white" style="background:linear-gradient(135deg,${pesoCorDe(c,hoje.ma)},${pesoCorDe(c,hoje.ma)}cc)">
+  <p class="text-sm font-bold opacity-90">📅 Hoje</p>
+  <p class="text-3xl font-bold mb-3 break-words">${escHtml(hoje.ma)}</p>
+  ${hoje.feito ? `<p class="font-bold">✅ Feito hoje!</p><button onclick="pesoMarcarHoje('')" class="mt-2 text-xs underline opacity-90">desmarcar</button>`
+  : `<div class="flex gap-2 flex-wrap">
+      <button onclick="pesoRegistrar(this.dataset.ma)" data-ma="${escHtml(hoje.ma)}" class="bg-white text-gray-800 px-4 py-2 rounded-lg font-bold shadow hover:shadow-lg">✍️ Registrar questões</button>
+      <button onclick="pesoMarcarHoje(this.dataset.ma)" data-ma="${escHtml(hoje.ma)}" class="bg-white/20 hover:bg-white/30 px-4 py-2 rounded-lg font-bold">✓ Marcar como feito</button>
+    </div>`}
+</div>` : ''}
+<div class="bg-gray-50 rounded-xl p-4 mb-6">
+  <h3 class="font-bold text-gray-700 mb-3">➕ Adicionar matéria</h3>
+  <div class="flex gap-3 flex-wrap items-end">
+    <div class="flex-1 min-w-[200px]"><label class="block text-xs font-bold text-gray-500 mb-1">Matéria</label>
+      <input id="pm-nome" placeholder="Ex: Técnicas Audiovisuais" onkeydown="if(event.key==='Enter')document.getElementById('pm-peso').focus()" class="w-full border-2 border-gray-300 rounded-lg p-2 focus:border-indigo-500 focus:outline-none"></div>
+    <div><label class="block text-xs font-bold text-gray-500 mb-1">Peso (%)</label>
+      <input id="pm-peso" type="number" min="1" placeholder="60" onkeydown="if(event.key==='Enter')pesoAddMateria()" class="w-24 border-2 border-gray-300 rounded-lg p-2 focus:border-indigo-500 focus:outline-none"></div>
+    <button onclick="pesoAddMateria()" class="bg-indigo-600 hover:bg-indigo-700 text-white px-5 py-2.5 rounded-lg font-bold">Adicionar</button>
+  </div>
+</div>
+${mats.length ? `
+<div class="bg-white border border-gray-200 rounded-xl overflow-x-auto mb-6">
+<table class="w-full text-sm min-w-[560px]">
+  <thead><tr class="text-left text-xs text-gray-500 uppercase bg-gray-50">
+    <th class="px-3 py-2">Matéria</th><th class="px-3 py-2">Peso</th><th class="px-3 py-2">Parte dos dias</th><th class="px-3 py-2 text-right">Dias feitos</th><th class="px-3 py-2 text-right">Questões</th><th class="px-3 py-2 text-right">Acertos</th><th></th>
+  </tr></thead>
+  <tbody>${mats.map(m=>{
+    const pct = Math.round(m.peso/total*100), qs = questoesDe(m.ma);
+    const qtd = qs.reduce((s,q)=>s+q.qtd,0), ac = qs.reduce((s,q)=>s+q.acertos,0);
+    return `<tr class="border-t border-gray-100">
+      <td class="px-3 py-2 font-semibold"><span class="inline-block w-3 h-3 rounded-sm mr-2 align-middle" style="background:${pesoCorDe(c,m.ma)}"></span>${escHtml(m.ma)}</td>
+      <td class="px-3 py-2"><input type="number" min="0" value="${m.peso}" onchange="pesoMudar('${m.id}', this.value)" class="w-20 border-2 border-gray-200 rounded-lg px-2 py-1 focus:border-indigo-500 focus:outline-none"></td>
+      <td class="px-3 py-2"><div class="flex items-center gap-2"><div class="flex-1 bg-gray-100 rounded-full h-2 min-w-[60px]"><div class="h-2 rounded-full" style="width:${pct}%;background:${pesoCorDe(c,m.ma)}"></div></div><span class="text-xs text-gray-500 w-9">${pct}%</span></div></td>
+      <td class="px-3 py-2 text-right tabular-nums">${cont[m.ma]||0}${diasTot?` <span class="text-xs text-gray-400">(${Math.round((cont[m.ma]||0)/diasTot*100)}%)</span>`:''}</td>
+      <td class="px-3 py-2 text-right tabular-nums">${qtd}</td>
+      <td class="px-3 py-2 text-right tabular-nums ${qtd?(ac/qtd>=0.7?'text-green-600':ac/qtd>=0.5?'text-amber-600':'text-red-600'):'text-gray-300'}">${qtd?Math.round(ac/qtd*100)+'%':'—'}</td>
+      <td class="px-3 py-2 text-right"><button onclick="delMateria('${m.id}')" class="text-xs text-red-500 hover:text-red-700 font-bold">remover</button></td>
+    </tr>`;
+  }).join('')}</tbody>
+</table>
+</div>
+<p class="text-xs text-gray-400 -mt-4 mb-6">Os pesos não precisam somar 100: valem em proporção (60/30/10 é o mesmo que 6/3/1).</p>
+<div class="bg-gray-50 rounded-xl p-4">
+  <h3 class="font-bold text-gray-700 mb-3">🗓️ Próximos 14 dias</h3>
+  <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2">${ag.map((d,i)=>`
+    <div class="rounded-lg p-2 text-white text-sm" style="background:${pesoCorDe(c,d.ma)}${d.feito?'':'dd'}">
+      <p class="text-[11px] font-bold opacity-90">${i===0?'Hoje':fmtAgendaLabel(d.iso)}</p>
+      <p class="font-bold leading-tight break-words">${escHtml(d.ma||'')}</p>
+      ${d.feito?'<p class="text-[11px]">✅ feito</p>':''}
+    </div>`).join('')}</div>
+</div>` : '<p class="text-gray-400 text-center py-10 bg-gray-50 rounded-xl">Adicione as matérias com o peso de cada uma (ex.: Técnicas Audiovisuais 60, Português 30, Direito 10).</p>'}`;
+}
+function renderAgendaPeso(c){
+  const hj = hojeISO(), feitos = pesoFeitos(c);
+  const segunda = segundaDeData(addDias(new Date(), agendaSemanaOffset*7));
+  const segISO = toISO(segunda);
+  const futuro = pesoAgenda(c, 120);
+  const diaHtml = iso => {
+    let ma = null, estado = '';
+    if(iso < hj){ ma = feitos[iso] || null; estado = ma ? 'feito' : 'vazio'; }
+    else { const d = futuro.find(x=>x.iso===iso); ma = d?.ma || null; estado = d?.feito ? 'feito' : iso===hj ? 'hoje' : 'futuro'; }
+    const cor = ma ? pesoCorDe(c, ma) : '#d1d5db';
+    return `<div class="border-l-4 rounded-xl p-3 ${iso===hj?'bg-indigo-50':'bg-white border'}" style="border-left-color:${cor}">
+      <div class="flex items-center gap-2 mb-1"><strong class="text-sm ${iso===hj?'text-indigo-700':'text-gray-700'}">${fmtAgendaLabel(iso)}</strong>${iso===hj?'<span class="bg-indigo-500 text-white text-xs font-bold px-2 py-0.5 rounded-full">hoje</span>':''}</div>
+      ${ma ? `<div class="flex items-center gap-2 flex-wrap">
+        <span class="font-bold" style="color:${cor}">${estado==='feito'?'✅ ':''}${escHtml(ma)}</span>
+        ${estado==='hoje' ? `<button onclick="pesoRegistrar(this.dataset.ma)" data-ma="${escHtml(ma)}" class="text-xs bg-indigo-600 hover:bg-indigo-700 text-white px-2 py-1 rounded font-bold">✍️ Registrar questões</button><button onclick="pesoMarcarHoje(this.dataset.ma)" data-ma="${escHtml(ma)}" class="text-xs text-indigo-600 hover:underline font-bold">✓ feito</button>` : ''}
+      </div>` : `<span class="text-sm text-gray-400">${estado==='vazio'?'— sem estudo (a matéria passou para o dia seguinte)':'—'}</span>`}
+    </div>`;
+  };
+  return `
+<h2 class="text-2xl font-bold mb-2">🗓️ Agenda por peso — ${escHtml(c.nome)}</h2>
+<p class="text-gray-500 text-sm mb-4">1 matéria por dia, só questões. Os próximos dias se ajustam ao que você fez.</p>
+<div class="flex items-center gap-3 mb-4 flex-wrap">
+  <button onclick="mudarSemanaAgenda(-1)" class="bg-gray-200 hover:bg-gray-300 text-gray-700 w-9 h-9 rounded-lg font-bold text-lg" title="Semana anterior">←</button>
+  <div class="font-bold text-gray-700 text-sm min-w-[180px] text-center">${fmtDMY(segunda)} — ${fmtDMY(addDias(segunda,6))}</div>
+  <button onclick="mudarSemanaAgenda(1)" class="bg-gray-200 hover:bg-gray-300 text-gray-700 w-9 h-9 rounded-lg font-bold text-lg" title="Próxima semana">→</button>
+  ${agendaSemanaOffset!==0?`<button onclick="irParaSemanaAtualAgenda()" class="text-indigo-600 hover:underline text-xs font-bold">Voltar pra hoje</button>`:''}
+</div>
+${pesoMaterias(c).length ? `<div class="space-y-2">${[0,1,2,3,4,5,6].map(i=>diaHtml(addDiasISO(segISO,i))).join('')}</div>`
+  : '<p class="text-gray-400 text-center py-10 bg-gray-50 rounded-xl">Cadastre as matérias e os pesos na aba Plano.</p>'}`;
 }
 // Lê um plano em texto:
 //   CRONOGRAMA X — NOME DO PLANO      (1ª linha: nome)
@@ -1508,7 +1700,7 @@ function editData(id){
 }
 
 // ===== QUESTÕES =====
-function registrarQuestoes(ma){
+function registrarQuestoes(ma, aoSalvar){
   const hoje=new Date();
   const hojeISO = hoje.getFullYear()+'-'+String(hoje.getMonth()+1).padStart(2,'0')+'-'+String(hoje.getDate()).padStart(2,'0');
 
@@ -1561,6 +1753,7 @@ function registrarQuestoes(ma){
     const [y,m,d] = dataStr.split('-');
     const dataFmt = `${d}/${m}/${y}`;
     currentC().questoes.push({id:Date.now(),ma,data:dataFmt,qtd,acertos});
+    if(aoSalvar) aoSalvar();
     document.getElementById('modal-root').innerHTML = '';
     sv();rend();
     ntf(`🎉 +${qtd} questões em ${ma} (${acertos} acertos, ${qtd-acertos} erros)!`);
@@ -4235,12 +4428,19 @@ function rend(){
   ${e.cronogramas.length>1?`<button onclick="excluirCronograma()" class="bg-red-50 text-red-600 px-3 py-2 rounded-lg text-sm font-bold hover:bg-red-100">🗑️ Excluir</button>`:''}
 </div>
 
-<div class="grid grid-cols-2 md:grid-cols-4 gap-4 mt-4">
+${c.tipo==='peso'?(()=>{
+  const qs=c.questoes||[], qtd=qs.reduce((s,q)=>s+q.qtd,0), ac=qs.reduce((s,q)=>s+q.acertos,0);
+  return `<div class="grid grid-cols-2 md:grid-cols-4 gap-4 mt-4">
+<div class="bg-gradient-to-br from-indigo-100 to-indigo-200 p-4 rounded-xl"><p class="text-sm font-bold text-indigo-900 mb-1">✍️ Questões</p><p class="text-3xl font-bold text-indigo-700">${qtd}</p><p class="text-xs text-indigo-600">feitas</p></div>
+<div class="bg-gradient-to-br from-green-100 to-green-200 p-4 rounded-xl"><p class="text-sm font-bold text-green-900 mb-1">🎯 Acertos</p><p class="text-3xl font-bold text-green-700">${qtd?Math.round(ac/qtd*100):0}%</p><p class="text-xs text-green-600">${ac} de ${qtd}</p></div>
+<div class="bg-gradient-to-br from-purple-100 to-purple-200 p-4 rounded-xl"><p class="text-sm font-bold text-purple-900 mb-1">📅 Dias estudados</p><p class="text-3xl font-bold text-purple-700">${Object.keys(pesoFeitos(c)).length}</p><p class="text-xs text-purple-600">${pesoMaterias(c).length} matérias</p></div>
+<div class="bg-gradient-to-br from-orange-100 to-orange-200 p-4 rounded-xl"><p class="text-sm font-bold text-orange-900 mb-1">🔔 Revisões</p><p class="text-3xl font-bold text-orange-700">${pd}</p><p class="text-xs text-orange-600">${c.stats.r} completas</p></div>
+</div>`;})():`<div class="grid grid-cols-2 md:grid-cols-4 gap-4 mt-4">
 <div class="bg-gradient-to-br from-indigo-100 to-indigo-200 p-4 rounded-xl"><p class="text-sm font-bold text-indigo-900 mb-1">📚 Aulas</p><p class="text-3xl font-bold text-indigo-700">${c.stats.a}</p><p class="text-xs text-indigo-600">de ${ta}</p></div>
 <div class="bg-gradient-to-br from-green-100 to-green-200 p-4 rounded-xl"><p class="text-sm font-bold text-green-900 mb-1">📖 Matérias</p><p class="text-3xl font-bold text-green-700">${concluidas.length}</p><p class="text-xs text-green-600">de ${doPlano.length} concluídas</p></div>
 <div class="bg-gradient-to-br from-purple-100 to-purple-200 p-4 rounded-xl"><p class="text-sm font-bold text-purple-900 mb-1">📊 Progresso</p><p class="text-3xl font-bold text-purple-700">${pg}%</p></div>
 <div class="bg-gradient-to-br from-orange-100 to-orange-200 p-4 rounded-xl"><p class="text-sm font-bold text-orange-900 mb-1">🔔 Revisões</p><p class="text-3xl font-bold text-orange-700">${pd}</p><p class="text-xs text-orange-600">${c.stats.r} completas</p></div>
-</div>
+</div>`}
 </div>
 
 <div class="bg-white rounded-t-2xl shadow-xl">
@@ -4259,7 +4459,7 @@ function rend(){
 
 <div class="bg-white rounded-b-2xl shadow-xl p-6 mb-6">
 
-${e.aba==='plano'?(matConteudosAberta(c)?renderConteudos(c, matConteudosAberta(c)):`
+${e.aba==='plano'?(c.tipo==='peso'?renderPlanoPeso(c):matConteudosAberta(c)?renderConteudos(c, matConteudosAberta(c)):`
 <h2 class="text-2xl font-bold mb-4">📋 Plano de Estudo — ${c.nome}</h2>
 
 <div class="bg-gray-50 rounded-xl p-4 mb-8">
@@ -4358,7 +4558,7 @@ ${concluidas.map(item=>`
 </details>`:''}
 `):''}
 
-${e.aba==='agenda'?(c.agendaFixa?renderAgendaFixa(c):`
+${e.aba==='agenda'?(c.tipo==='peso'?renderAgendaPeso(c):c.agendaFixa?renderAgendaFixa(c):`
 <div class="flex items-center gap-3 mb-2 flex-wrap">
   <h2 class="text-2xl font-bold flex-1">🗓️ Agenda mesclada — ${c.nome}</h2>
   <button onclick="importarAgendaTexto()" title="Usar uma agenda pronta, com o que estudar em cada dia" class="bg-white border-2 border-indigo-200 text-indigo-700 hover:bg-indigo-50 px-3 py-2 rounded-lg text-sm font-bold">📥 Importar agenda (texto)</button>
@@ -4673,6 +4873,11 @@ ${e.cronogramas.length>1&&pdEscopo()==='todos'?pdResumoPorPlano():''}
   window.irParaSemanaDaData = irParaSemanaDaData;
   window.mudarSemanaRevs = mudarSemanaRevs;
   window.reorganizarRevs = reorganizarRevs;
+  window.criarCronograma = criarCronograma;
+  window.pesoAddMateria = pesoAddMateria;
+  window.pesoMudar = pesoMudar;
+  window.pesoRegistrar = pesoRegistrar;
+  window.pesoMarcarHoje = pesoMarcarHoje;
   window.confirmarRevsPorDia = confirmarRevsPorDia;
   window.irParaSemanaAtualRevs = irParaSemanaAtualRevs;
   window.irParaSemanaRevsDaData = irParaSemanaRevsDaData;
