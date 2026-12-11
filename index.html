@@ -4107,6 +4107,85 @@ function pomoCreditarPD(min){
   sv();
   return registro.id;
 }
+// ===== LANÇAR PDs EM DATAS PASSADAS =====
+// Cria registros como os do cronômetro (25 min cada; a fração vira minutos),
+// marcados com manual:true para poderem ser removidos nesta mesma tela.
+function pdPassadoAbrir(){
+  const ontem = addDias(new Date(),-1);
+  const iso = d => d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+  const hojeIso = iso(new Date());
+  document.getElementById('modal-root').innerHTML = `
+    <div class="modal-overlay" id="modal-overlay"><div class="modal-box fade" style="max-width:480px;max-height:90vh;overflow-y:auto">
+      <h3 class="text-lg font-bold mb-3">➕ Lançar PDs de outro dia</h3>
+      <label class="block text-sm font-semibold text-gray-700 mb-1">Data</label>
+      <input id="pdp-data" type="date" value="${iso(ontem)}" max="${hojeIso}" onchange="pdPassadoLista()" class="w-full border-2 border-gray-300 rounded-lg p-2 text-sm mb-3 focus:border-orange-500 focus:outline-none">
+      ${e.cronogramas.length>1?`<label class="block text-sm font-semibold text-gray-700 mb-1">Cronograma</label>
+      <select id="pdp-crono" onchange="pdPassadoLista()" class="w-full border-2 border-gray-300 rounded-lg p-2 text-sm mb-3">
+        ${e.cronogramas.map(c=>`<option value="${c.id}" ${c.id===e.currentCronoId?'selected':''}>${escHtml(c.nome)}</option>`).join('')}
+      </select>`:''}
+      <label class="block text-sm font-semibold text-gray-700 mb-1">Quantos PDs? <span class="font-normal text-gray-500">(pode ser 2,5)</span></label>
+      <input id="pdp-qtd" type="number" min="0.1" step="0.1" value="1" class="w-full border-2 border-gray-300 rounded-lg p-2 text-sm mb-3 focus:border-orange-500 focus:outline-none">
+      <div id="pdp-lista" class="text-sm mb-3"></div>
+      <div class="flex justify-end gap-2">
+        <button onclick="document.getElementById('modal-root').innerHTML=''" class="px-4 py-2 rounded-lg bg-gray-200 hover:bg-gray-300 text-sm">Fechar</button>
+        <button onclick="pdPassadoSalvar()" class="px-4 py-2 rounded-lg bg-orange-500 hover:bg-orange-600 text-white text-sm font-bold">Lançar</button>
+      </div>
+    </div></div>`;
+  pdPassadoLista();
+}
+function pdPassadoEscolha(){
+  const v = (document.getElementById('pdp-data')||{}).value || '';
+  const m = v.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  const data = m ? m[3]+'/'+m[2]+'/'+m[1] : '';
+  const sel = document.getElementById('pdp-crono');
+  const cron = (sel && e.cronogramas.find(c=>c.id===sel.value)) || currentC();
+  return {data, cron};
+}
+function pdPassadoLista(){
+  const {data, cron} = pdPassadoEscolha();
+  const box = document.getElementById('pdp-lista');
+  if(!box) return;
+  if(!data){ box.innerHTML=''; return; }
+  const doDia = (cron.pomodoros||[]).filter(p=>p.data===data);
+  const manuais = doDia.filter(p=>p.manual);
+  box.innerHTML = `<p class="text-gray-600 mb-1">Já registrado em ${data}: <b>${fmtPD(pdsDe(doDia))} PDs</b></p>`+
+    manuais.map(p=>`<div class="flex items-center justify-between bg-orange-50 rounded-lg px-3 py-1 mb-1">
+      <span>Lançado à mão: ${fmtPD(pdsDe([p]))} PD</span>
+      <button onclick="pdPassadoRemover(${p.id})" class="text-red-500 hover:text-red-700 font-bold" title="Remover">✕</button>
+    </div>`).join('');
+}
+function pdPassadoSalvar(){
+  const {data, cron} = pdPassadoEscolha();
+  const qtd = parseFloat(String((document.getElementById('pdp-qtd')||{}).value||'').replace(',','.'));
+  if(!data){ ntf('Escolha a data','warn'); return; }
+  if(!(qtd>0) || qtd>50){ ntf('Digite quantos PDs (entre 0,1 e 50)','warn'); return; }
+  const [d,mm,a] = data.split('/').map(Number);
+  if(new Date(a,mm-1,d) > new Date()){ ntf('A data não pode ser no futuro','warn'); return; }
+  const minPD = POMO_DURACAO/60;
+  const total = Math.round(qtd*minPD);
+  const base = Date.now();
+  let resto = total, i = 0;
+  while(resto>0){
+    const min = Math.min(minPD, resto);
+    cron.pomodoros.push({id:base+i, data, min, manual:true});
+    resto -= min; i++;
+  }
+  sv(); rend();
+  ntf('✅ '+fmtPD(qtd)+' PD(s) lançado(s) em '+data);
+  pdPassadoAbrir();
+  const inp = document.getElementById('pdp-data');
+  if(inp){ inp.value = a+'-'+String(mm).padStart(2,'0')+'-'+String(d).padStart(2,'0'); }
+  const sel = document.getElementById('pdp-crono'); if(sel) sel.value = cron.id;
+  pdPassadoLista();
+}
+function pdPassadoRemover(id){
+  const {cron} = pdPassadoEscolha();
+  const i = cron.pomodoros.findIndex(p=>p.id===id && p.manual);
+  if(i<0) return;
+  cron.pomodoros.splice(i,1);
+  sv(); rend();
+  pdPassadoLista();
+}
 function pomoAdicionarMinutosExtras(min){
   if(min<=0) return;
   const cron = e.cronogramas.find(c=>c.id===pomoCronoId) || currentC();
@@ -4987,6 +5066,7 @@ ${e.cronogramas.length>1?`<div class="flex items-center gap-2 mb-4 flex-wrap">
 <div class="bg-gradient-to-br from-yellow-100 to-yellow-200 p-4 rounded-xl"><p class="text-sm font-bold text-yellow-900 mb-1">⏱️ Minutos/semana</p><p class="text-3xl font-bold text-yellow-700">${minutosSemana()}</p></div>
 <div class="bg-gradient-to-br from-red-100 to-red-200 p-4 rounded-xl"><p class="text-sm font-bold text-red-900 mb-1">🎯 PDs no total</p><p class="text-3xl font-bold text-red-700">${pomodorosTotal()}</p></div>
 </div>
+<div class="mb-8 -mt-4"><button onclick="pdPassadoAbrir()" class="bg-white border-2 border-orange-300 text-orange-700 hover:bg-orange-50 px-4 py-2 rounded-lg text-sm font-bold">➕ Lançar PDs de outro dia</button></div>
 
 <div class="bg-gray-50 rounded-xl p-4 ${e.cronogramas.length>1&&pdEscopo()==='todos'?'mb-8':''}">
 <h3 class="font-bold text-gray-700 mb-3">📊 PDs concluídos — últimos 14 dias${e.cronogramas.length>1?` <span class="text-sm font-normal text-gray-500">(${pdEscopo()==='todos'?'todos os cronogramas':escHtml(c.nome)})</span>`:''}</h3>
@@ -5092,6 +5172,10 @@ ${e.cronogramas.length>1&&pdEscopo()==='todos'?pdResumoPorPlano():''}
   window.pomoContinuarEstudando = pomoContinuarEstudando;
   window.pomoIniciarPausa = pomoIniciarPausa;
   window.pomoPararExtra = pomoPararExtra;
+  window.pdPassadoAbrir = pdPassadoAbrir;
+  window.pdPassadoLista = pdPassadoLista;
+  window.pdPassadoSalvar = pdPassadoSalvar;
+  window.pdPassadoRemover = pdPassadoRemover;
   window.exp = exp;
   window.imp = imp;
   window.rst = rst;
