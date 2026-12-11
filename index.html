@@ -48,7 +48,7 @@ textarea{resize:vertical;min-height:60px}
 
 <script type="module">
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js';
-import { getFirestore, doc, setDoc, getDoc, deleteDoc, onSnapshot } from 'https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js';
+import { getFirestore, doc, setDoc, getDoc, deleteDoc, onSnapshot, runTransaction } from 'https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js';
 import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, createUserWithEmailAndPassword, sendPasswordResetEmail, signOut, GoogleAuthProvider, signInWithPopup } from 'https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js';
 import { iniciarGame, renderGame } from './game.js';
 
@@ -213,18 +213,152 @@ function showSyncStatus(msg, type='info') {
   if(type!=='syncing') setTimeout(()=>{document.getElementById('sync-status').innerHTML='';},3000);
 }
 
-async function saveToCloud() {
-  if(!syncEnabled || !userId) return;
+// ===== SALVAR NA NUVEM SEM APAGAR O QUE OUTRO APARELHO FEZ =====
+// versaoBase = lastUpdated da versão da nuvem em que este aparelho está baseado.
+// Antes de gravar, confere (numa transação) se a nuvem ainda está nessa versão.
+// Se outro aparelho salvou depois, este aparelho está desatualizado: NÃO grava
+// por cima; carrega a versão da nuvem e guarda a sua numa cópia local.
+let versaoBase = '';
+let filaSalvar = Promise.resolve();
+let faltaSalvarNuvem = false;
+
+function saveToCloud() {
+  if(!syncEnabled || !userId) return Promise.resolve();
+  try{localStorage.setItem('cron2',JSON.stringify(e))}catch{}
+  filaSalvar = filaSalvar.then(gravarNaNuvem, gravarNaNuvem);
+  return filaSalvar;
+}
+
+async function gravarNaNuvem(){
+  if(!userId) return;
+  const docRef = doc(db,'cronogramas',userId);
+  const agora = new Date().toISOString();
+  let versaoNuvem = null;
   try {
     showSyncStatus('Sincronizando...','syncing');
-    const docRef = doc(db,'cronogramas',userId);
-    await setDoc(docRef,{...e,lastUpdated:new Date().toISOString()});
+    await runTransaction(db, async tx => {
+      versaoNuvem = null;
+      const snap = await tx.get(docRef);
+      const naNuvem = snap.exists() ? (snap.data().lastUpdated || '') : '';
+      if(naNuvem && naNuvem !== versaoBase){ versaoNuvem = snap.data(); return; }
+      tx.set(docRef,{...e,lastUpdated:agora});
+    });
+    if(versaoNuvem){
+      guardarCopiaLocal(e, 'desatualizado');
+      versaoBase = versaoNuvem.lastUpdated || '';
+      migrar(versaoNuvem);
+      try{localStorage.setItem('cron2',JSON.stringify(e))}catch{}
+      faltaSalvarNuvem = false;
+      rend();
+      showSyncStatus('Atualizado da nuvem','info');
+      ntf('⚠️ Este aparelho estava desatualizado: carreguei os dados mais novos da nuvem. Refaça a última ação aqui.','warn');
+      return;
+    }
+    versaoBase = agora;
+    e.lastUpdated = agora;
+    faltaSalvarNuvem = false;
     showSyncStatus('Salvo na nuvem!','success');
   } catch(error) {
     console.error('Erro ao salvar:',error);
-    showSyncStatus('Erro ao sincronizar','error');
+    faltaSalvarNuvem = true;
+    showSyncStatus('Sem conexão: salvo só neste aparelho','error');
   }
-  try{localStorage.setItem('cron2',JSON.stringify(e))}catch{}
+}
+
+// Ao voltar a conexão, manda o que ficou só neste aparelho
+window.addEventListener('online', ()=>{ if(faltaSalvarNuvem) saveToCloud(); });
+
+// Ao voltar para a aba (ex.: tablet que ficou dias aberto), busca a versão da nuvem
+document.addEventListener('visibilitychange', async ()=>{
+  if(document.visibilityState!=='visible' || !userId || isLoading) return;
+  try{
+    const snap = await getDoc(doc(db,'cronogramas',userId));
+    if(!snap.exists()) return;
+    const data = snap.data();
+    const naNuvem = data.lastUpdated || '';
+    if(naNuvem && naNuvem !== versaoBase && naNuvem > versaoBase){
+      if(faltaSalvarNuvem) guardarCopiaLocal(e, 'desatualizado');
+      versaoBase = naNuvem;
+      migrar(data);
+      faltaSalvarNuvem = false;
+      try{localStorage.setItem('cron2',JSON.stringify(e))}catch{}
+      rend();
+      ntf('🔄 Atualizado de outro dispositivo!');
+    }
+  }catch(err){ console.error('Erro ao conferir a nuvem:',err); }
+});
+
+// ===== CÓPIAS LOCAIS (para recuperar dados) =====
+// Guarda até 5 versões deste aparelho no navegador: a que estava aqui ao abrir
+// o app e as que foram trocadas pela versão da nuvem.
+const COPIAS_KEY = 'cron2-copias';
+function lerCopiasLocais(){
+  try{ return JSON.parse(localStorage.getItem(COPIAS_KEY)||'[]'); }catch{ return []; }
+}
+function guardarCopiaLocal(dados, motivo){
+  try{
+    const txt = typeof dados === 'string' ? dados : JSON.stringify(dados);
+    if(!txt) return;
+    const copias = lerCopiasLocais();
+    if(copias.some(c=>c.dados===txt)) return;
+    copias.unshift({ em:new Date().toISOString(), motivo, dados:txt });
+    while(copias.length>5) copias.pop();
+    localStorage.setItem(COPIAS_KEY, JSON.stringify(copias));
+  }catch(err){ console.error('Erro ao guardar cópia local:',err); }
+}
+// A versão que este navegador tinha antes de abrir o app fica guardada
+try{ const s=localStorage.getItem('cron2'); if(s) guardarCopiaLocal(s,'ao abrir'); }catch{}
+
+function resumoDados(d){
+  const cs = (d && d.cronogramas) || [];
+  let pds=0, questoes=0, ult='';
+  const dmy = t => { const m=String(t||'').match(/(\d{2})\/(\d{2})\/(\d{4})/); return m? m[3]+m[2]+m[1] : ''; };
+  cs.forEach(c=>{
+    (c.pomodoros||[]).forEach(p=>{ pds++; const k=dmy(p.data); if(k>ult) ult=k; });
+    (c.questoes||[]).forEach(q=>{ questoes+=Number(q.qtd)||0; const k=dmy(q.data); if(k>ult) ult=k; });
+  });
+  const ultTxt = ult ? ult.slice(6,8)+'/'+ult.slice(4,6)+'/'+ult.slice(0,4) : '—';
+  return { pds, questoes, ultTxt };
+}
+
+function abrirRecuperar(){
+  const copias = lerCopiasLocais();
+  const atual = resumoDados(e);
+  const linhas = copias.map((c,i)=>{
+    let r; try{ r = resumoDados(JSON.parse(c.dados)); }catch{ return ''; }
+    const quando = new Date(c.em).toLocaleString('pt-BR');
+    return `<div class="border-2 border-gray-200 rounded-xl p-3 mb-2 flex items-center justify-between gap-3">
+      <div class="text-sm"><b>${quando}</b> <span class="text-xs text-gray-500">(${escHtml(c.motivo)})</span><br>
+      ${r.pds} PDs · ${r.questoes} questões · último registro: ${r.ultTxt}</div>
+      <button onclick="restaurarCopia(${i})" class="bg-green-500 text-white px-3 py-2 rounded-lg hover:bg-green-600 text-sm font-medium whitespace-nowrap">Restaurar</button>
+    </div>`;
+  }).join('');
+  document.getElementById('modal-root').innerHTML = `
+    <div class="modal-overlay" id="modal-overlay"><div class="modal-box fade" style="max-width:560px;max-height:90vh;overflow-y:auto">
+      <h3 class="text-lg font-bold mb-2">♻️ Recuperar dados deste aparelho</h3>
+      <p class="text-sm text-gray-600 mb-3">Agora (na nuvem): <b>${atual.pds} PDs · ${atual.questoes} questões · último registro: ${atual.ultTxt}</b></p>
+      ${linhas || '<p class="text-sm text-gray-500 mb-3">Nenhuma cópia guardada neste aparelho.</p>'}
+      <p class="text-xs text-gray-500 mt-2">Restaurar troca os dados da nuvem pelos da cópia (a versão atual também fica guardada como cópia).</p>
+      <div class="text-right mt-3"><button onclick="document.getElementById('modal-root').innerHTML=''" class="px-4 py-2 rounded-lg bg-gray-200 hover:bg-gray-300 text-sm">Fechar</button></div>
+    </div></div>`;
+}
+
+async function restaurarCopia(i){
+  const c = lerCopiasLocais()[i];
+  if(!c) return;
+  if(!confirm('Restaurar esta cópia? Os dados atuais serão trocados por ela.')) return;
+  try{
+    const dados = JSON.parse(c.dados);
+    guardarCopiaLocal(e, 'antes de restaurar');
+    if(!migrar(dados)) throw new Error('formato inválido');
+    // A restauração é escolha do usuário: grava por cima da versão da nuvem
+    const snap = await getDoc(doc(db,'cronogramas',userId));
+    versaoBase = snap.exists() ? (snap.data().lastUpdated||'') : '';
+    document.getElementById('modal-root').innerHTML='';
+    await saveToCloud();
+    rend();
+    ntf('✅ Cópia restaurada!');
+  }catch(err){ console.error(err); ntf('❌ Não foi possível restaurar','er'); }
 }
 
 async function loadFromCloud() {
@@ -234,6 +368,7 @@ async function loadFromCloud() {
     const docSnap = await getDoc(docRef);
     if(docSnap.exists()) {
       const data = docSnap.data();
+      versaoBase = data.lastUpdated || '';
       if(!migrar(data)) garantirCronogramaPadrao();
       showSyncStatus('Carregado da nuvem!','success');
       // Passa revisões atrasadas para hoje e corrige as da mesma sequência que caíram no mesmo dia
@@ -278,12 +413,15 @@ function setupRealtimeSync() {
   if(unsubSnapshot) unsubSnapshot();
   const docRef = doc(db,'cronogramas',userId);
   unsubSnapshot = onSnapshot(docRef,(snap)=>{
-    if(snap.exists()&&!isLoading){
+    if(snap.exists()&&!isLoading&&!snap.metadata.hasPendingWrites){
       const data=snap.data();
-      const currentUpdate=e.lastUpdated||'';
       const cloudUpdate=data.lastUpdated||'';
-      if(cloudUpdate>currentUpdate){
+      if(cloudUpdate && cloudUpdate!==versaoBase && cloudUpdate>versaoBase){
+        if(faltaSalvarNuvem) guardarCopiaLocal(e,'desatualizado');
+        versaoBase=cloudUpdate;
+        faltaSalvarNuvem=false;
         migrar(data);
+        try{localStorage.setItem('cron2',JSON.stringify(e))}catch{}
         rend();
         ntf('🔄 Atualizado de outro dispositivo!');
       }
@@ -293,7 +431,6 @@ function setupRealtimeSync() {
 
 function sv(){
   saveToCloud();
-  try{localStorage.setItem('cron2',JSON.stringify(e))}catch{}
 }
 
 function ld(){
@@ -4413,6 +4550,7 @@ function rend(){
 <div class="flex gap-2 flex-wrap">
 <button onclick="exp()" class="bg-blue-500 text-white px-4 py-2 rounded-lg hover:bg-blue-600 text-sm font-medium">💾 Exportar</button>
 <label class="bg-green-500 text-white px-4 py-2 rounded-lg hover:bg-green-600 text-sm font-medium cursor-pointer">📥 Importar<input type="file" accept=".json" onchange="imp(event)" class="hidden"></label>
+<button onclick="abrirRecuperar()" class="bg-amber-500 text-white px-4 py-2 rounded-lg hover:bg-amber-600 text-sm font-medium">♻️ Recuperar</button>
 <button onclick="rst()" class="bg-red-500 text-white px-4 py-2 rounded-lg hover:bg-red-600 text-sm font-medium">🔄 Resetar</button>
 </div>
 </div>
@@ -4957,6 +5095,8 @@ ${e.cronogramas.length>1&&pdEscopo()==='todos'?pdResumoPorPlano():''}
   window.exp = exp;
   window.imp = imp;
   window.rst = rst;
+  window.abrirRecuperar = abrirRecuperar;
+  window.restaurarCopia = restaurarCopia;
   window.sair = sair;
   window.e = e;
   window.rend = rend;
